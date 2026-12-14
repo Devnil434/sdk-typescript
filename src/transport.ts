@@ -1,6 +1,6 @@
 import type { components } from "./schema.js";
 
-const VERSION = "11.5.0";
+const VERSION = "12.17.0";
 const DEFAULT_BASE_URL = "https://proofline.sh";
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_RETRIES = 3;
@@ -14,6 +14,7 @@ export type RunNowRefusal = components["schemas"]["RunNowRefusalView"];
 interface ConfigurationViolation {
   key: string;
   reason: string;
+  line?: number | null;
 }
 
 /** Recovery details for a refused API v2 configuration request. */
@@ -31,6 +32,7 @@ export type ConfigurationProblem =
   | {
       type: "urn:proofline:api:v2:invalid_configuration";
       errors: ConfigurationViolation[];
+      notices?: ConfigurationViolation[];
     }
   | {
       type: "urn:proofline:api:v2:approval_required";
@@ -44,6 +46,7 @@ export interface ProblemFields {
   refusal?: RunNowRefusal;
   repositoryName?: string;
   configurationProblem?: ConfigurationProblem;
+  code?: string;
 }
 
 export class SecretToken {
@@ -127,6 +130,11 @@ export class ProoflineError extends Error {
     return this.#fields.configurationProblem;
   }
 
+  /** The problem's stable code, such as `private_beta_required`, when the server sends one. */
+  get code(): string | undefined {
+    return this.#fields.code;
+  }
+
   toJSON(): { status: number } {
     return { status: this.status };
   }
@@ -141,6 +149,10 @@ export interface ClientOptions {
   baseUrl?: string;
   token?: string | SecretToken;
   requestTimeoutMs?: number;
+}
+
+export interface RequestOptions {
+  signal?: AbortSignal;
 }
 
 export interface Parameters {
@@ -221,12 +233,29 @@ function positive(value: number, name: string): number {
   return value;
 }
 
+export function aborted(): ProoflineError {
+  return new ProoflineError(
+    0,
+    "urn:proofline:sdk:aborted",
+    "the request was aborted",
+  );
+}
+
+function callerAborted(
+  signal: AbortSignal,
+  timeoutSignal: AbortSignal,
+): boolean {
+  // AbortSignal.any retains the first abort reason, even if both inputs abort.
+  return signal.aborted && signal.reason !== timeoutSignal.reason;
+}
+
 async function decoded(
   response: Response,
   deadline: number,
-  signal: AbortSignal,
+  timeoutSignal: AbortSignal,
   waitTimeout: boolean,
   decode: (text: string, headers: Headers) => unknown,
+  signal: AbortSignal,
 ): Promise<unknown> {
   const reader = response.body?.getReader();
   if (!reader) {
@@ -239,6 +268,7 @@ async function decoded(
   }
   const chunks: Uint8Array[] = [];
   let size = 0;
+  let data: Uint8Array;
   try {
     for (;;) {
       const { value, done } = await reader.read();
@@ -254,23 +284,16 @@ async function decoded(
       }
       chunks.push(value);
     }
-    const data = new Uint8Array(size);
+    data = new Uint8Array(size);
     let offset = 0;
     for (const chunk of chunks) {
       data.set(chunk, offset);
       offset += chunk.length;
     }
-    const decoder = new TextDecoder("utf-8", { fatal: true });
-    if (response.ok) return decode(decoder.decode(data), response.headers);
-    try {
-      return JSON.parse(decoder.decode(data)) as unknown;
-    } catch {
-      // A complete HTTP refusal need not carry a UTF-8 JSON Problem to be retryable.
-      return undefined;
-    }
   } catch (error) {
     if (error instanceof ProoflineError) throw error;
-    if (response.ok && (signal.aborted || performance.now() >= deadline))
+    if (callerAborted(signal, timeoutSignal)) throw aborted();
+    if (response.ok && (timeoutSignal.aborted || performance.now() >= deadline))
       throw new ProoflineError(
         0,
         waitTimeout
@@ -283,10 +306,40 @@ async function decoded(
     throw new ProoflineError(
       response.status,
       "urn:proofline:sdk:invalid-response",
-      "the response is not valid UTF-8 JSON",
+      "the response body stream ended before completion",
     );
   } finally {
     reader.releaseLock();
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(data);
+  } catch {
+    // A complete HTTP refusal need not carry valid UTF-8 to be retryable.
+    if (!response.ok) return undefined;
+    throw new ProoflineError(
+      response.status,
+      "urn:proofline:sdk:invalid-response",
+      "the response is not valid UTF-8",
+    );
+  }
+  if (response.ok) {
+    try {
+      return decode(text, response.headers);
+    } catch (error) {
+      if (error instanceof ProoflineError) throw error;
+      throw new ProoflineError(
+        response.status,
+        "urn:proofline:sdk:invalid-response",
+        "the response is not valid UTF-8 JSON",
+      );
+    }
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    // A complete HTTP refusal need not carry a UTF-8 JSON Problem to be retryable.
+    return undefined;
   }
 }
 
@@ -350,14 +403,16 @@ function refusal(value: unknown): RunNowRefusal | undefined {
   return shape?.(value) ? (value as RunNowRefusal) : undefined;
 }
 
-function configurationViolation(
-  value: unknown,
-): value is ConfigurationViolation {
-  return (
-    record(value) &&
-    typeof value.key === "string" &&
-    typeof value.reason === "string"
-  );
+function configurationViolation(value: unknown): ConfigurationViolation | null {
+  if (!record(value)) return null;
+  const { key, reason, line } = value;
+  if (typeof key !== "string" || typeof reason !== "string") return null;
+  if (
+    line === null ||
+    (typeof line === "number" && Number.isSafeInteger(line) && line >= 0)
+  )
+    return { key, reason, line };
+  return { key, reason };
 }
 
 // Undefined means an unrelated problem. Null means a recognized type with malformed fields.
@@ -387,13 +442,21 @@ function configurationProblem(
         return null;
       return { type, key, owner: { layer, resource_id } };
     }
-    case "urn:proofline:api:v2:invalid_configuration":
-      if (!Array.isArray(errors) || !errors.every(configurationViolation))
-        return null;
+    case "urn:proofline:api:v2:invalid_configuration": {
+      if (!Array.isArray(errors)) return null;
+      const violations = errors.map(configurationViolation);
+      if (!violations.every((violation) => violation !== null)) return null;
+      const notices = Array.isArray(body.notices)
+        ? body.notices
+            .map(configurationViolation)
+            .filter((notice) => notice !== null)
+        : undefined;
       return {
         type,
-        errors: errors.map(({ key, reason }) => ({ key, reason })),
+        errors: violations,
+        ...(notices === undefined ? {} : { notices }),
       };
+    }
     case "urn:proofline:api:v2:approval_required":
       if (
         typeof approval_id !== "string" ||
@@ -429,7 +492,10 @@ function problem(
         ? "the server refused the request without a problem detail"
         : // Logged internal errors omit detail; the problem itself still arrived.
           `the server returned the problem "${title}" without a detail`;
-  const fields = title === undefined ? {} : { title };
+  const fields: ProblemFields = {
+    ...(title === undefined ? {} : { title }),
+    ...(typeof body.code === "string" ? { code: body.code } : {}),
+  };
   const configuration = configurationProblem(type, body);
   if (configuration === null)
     return new ProoflineError(
@@ -461,6 +527,7 @@ function problem(
       fields,
     );
   return new ProoflineError(status, type, detail, {
+    ...fields,
     title,
     refusal: view,
     repositoryName: body.repository_name,
@@ -515,8 +582,44 @@ function httpDate(value: string): number {
     : Number.NaN;
 }
 
-export function sleep(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+const MAX_TIMER_MS = 2_147_483_647;
+
+export function sleep(
+  milliseconds: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) return Promise.reject(aborted());
+  if (milliseconds <= 0 && !signal) return Promise.resolve();
+  // Use a dependent signal so earlier listeners calling stopImmediatePropagation() cannot suppress sleep cancellation.
+  const localSignal = signal ? AbortSignal.any([signal]) : undefined;
+  const target = performance.now() + milliseconds;
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      reject(aborted());
+    };
+    const schedule = (delay: number) => {
+      if (delay <= MAX_TIMER_MS) {
+        timer = setTimeout(() => {
+          localSignal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, delay);
+        return;
+      }
+      timer = setTimeout(() => {
+        const remaining = target - performance.now();
+        if (remaining <= 0) {
+          localSignal?.removeEventListener("abort", onAbort);
+          resolve();
+        } else {
+          schedule(remaining);
+        }
+      }, MAX_TIMER_MS);
+    };
+    localSignal?.addEventListener("abort", onAbort, { once: true });
+    schedule(milliseconds);
+  });
 }
 
 export class Transport {
@@ -552,6 +655,7 @@ export class Transport {
       JSON.parse(text),
     accept = "application/json, application/problem+json",
     mcpPhase?: "initialize" | "notification" | "call",
+    callerSignal?: AbortSignal,
   ): Promise<T> {
     const path = Object.entries(parameters.path ?? {}).reduce(
       (value, [key, coordinateValue]) =>
@@ -561,14 +665,24 @@ export class Transport {
     if (/[{}]/.test(path))
       throw new TypeError("a required path coordinate is missing");
     const url = new URL(path, this.#base);
+    // Every public query parameter is form style with explode: an array
+    // repeats its name and an object sends one pair per member.
     for (const [key, value] of Object.entries(parameters.query ?? {})) {
-      if (value !== null && value !== undefined)
-        url.searchParams.set(key, String(value));
+      if (value === null || value === undefined) continue;
+      const pairs: [string, unknown][] = Array.isArray(value)
+        ? value.map((item) => [key, item])
+        : typeof value === "object"
+          ? Object.entries(value)
+          : [[key, value]];
+      for (const [name, item] of pairs)
+        if (item !== null && item !== undefined)
+          url.searchParams.append(name, String(item));
     }
     const requestBody = body === undefined ? undefined : JSON.stringify(body);
     if (mcpPhase && new TextEncoder().encode(requestBody).length > 8192)
       throw new TypeError("MCP request exceeds 8192 bytes");
     for (let attempt = 0; ; attempt += 1) {
+      if (callerSignal?.aborted) throw aborted();
       const headers = new Headers({
         Accept: accept,
         "User-Agent": `proofline-typescript/${VERSION}`,
@@ -605,7 +719,10 @@ export class Transport {
           "the request deadline expired",
         );
       const requestDeadline = now + remaining;
-      const signal = AbortSignal.timeout(Math.ceil(remaining));
+      const timeoutSignal = AbortSignal.timeout(Math.ceil(remaining));
+      const signal = callerSignal
+        ? AbortSignal.any([timeoutSignal, callerSignal])
+        : timeoutSignal;
       let response: Response;
       try {
         response = await fetch(url, {
@@ -617,16 +734,23 @@ export class Transport {
           signal,
         });
       } catch {
-        if (signal.aborted && waitTimeout)
+        if (callerAborted(signal, timeoutSignal)) throw aborted();
+        if (timeoutSignal.aborted && waitTimeout)
           throw new ProoflineError(
             0,
             "urn:proofline:sdk:timeout",
             "the review wait deadline expired",
           );
+        if (timeoutSignal.aborted)
+          throw new ProoflineError(
+            0,
+            "urn:proofline:sdk:transport",
+            "the request did not receive a response within its timeout",
+          );
         throw new ProoflineError(
           0,
           "urn:proofline:sdk:transport",
-          "the request did not receive a response within its timeout",
+          "the request failed due to a transport error",
         );
       }
       if (mcpPhase && response.ok) {
@@ -650,9 +774,10 @@ export class Transport {
       const value = await decoded(
         response,
         requestDeadline,
-        signal,
+        timeoutSignal,
         waitTimeout,
         decode,
+        signal,
       );
       if (response.ok) return value as T;
       const error = problem(response.status, value, this.#token);
@@ -671,7 +796,7 @@ export class Transport {
           "the review timeout expires before the server permits a retry",
         );
       }
-      await sleep(delay);
+      await sleep(delay, callerSignal);
     }
   }
 }

@@ -872,6 +872,89 @@ test("a credit refusal keeps the server problem", async (t) => {
   assert.equal(fixture.calls.length, views.length * reviewRequests.length);
 });
 
+test("a refusal exposes the problem code only when it is a string", async (t) => {
+  let body;
+  const fixture = await server(t, (_request, response) =>
+    json(response, 403, body, { "Content-Type": "application/problem+json" }),
+  );
+  const client = new ProoflineClient({ baseUrl: fixture.baseUrl, token });
+  const path = { org_id: orgId, repo_id: repoId };
+  const cases = [
+    [{ code: "private_beta_required" }, "private_beta_required"],
+    [{}, undefined],
+    [{ code: 403 }, undefined],
+  ];
+  for (const [extra, code] of cases) {
+    body = {
+      title: "forbidden",
+      status: 403,
+      detail: "Agentic QA is in private beta. Ask for access in Settings.",
+      ...extra,
+    };
+    await assert.rejects(reviewRequests[0](client, path), (error) => {
+      assert(error instanceof ProoflineError);
+      assert.equal(error.status, 403);
+      assert.equal(error.type, "about:blank");
+      assert.equal(error.title, "forbidden");
+      assert.equal(error.code, code);
+      return true;
+    });
+  }
+  assert.equal(fixture.calls.length, cases.length);
+});
+
+test("configuration reads keep legacy bodies and expose revisions in companion methods", async (t) => {
+  const canonical = { revision: "body-revision", overrides: {}, effective: {} };
+  const explained = { ...canonical, explain: {} };
+  const etag = '"transport-revision"';
+  const { baseUrl, calls } = await server(t, (request, response) => {
+    const explain = new URL(request.url, "http://localhost").searchParams.get(
+      "explain",
+    );
+    if (explain === "true") return json(response, 200, explained);
+    return json(response, 200, canonical, { ETag: etag });
+  });
+  const client = new ProoflineClient({
+    baseUrl,
+    token: new SecretToken(token),
+  });
+  const operations = [
+    {
+      legacy: "getConfig",
+      companion: "getConfigWithRevision",
+      path: { org_id: orgId },
+      url: `/v2/orgs/${orgId}/config`,
+    },
+    {
+      legacy: "getRepoConfig",
+      companion: "getRepoConfigWithRevision",
+      path: { org_id: orgId, repo_id: repoId },
+      url: `/v2/orgs/${orgId}/repos/${repoId}/config`,
+    },
+  ];
+
+  for (const { legacy, companion, path, url } of operations) {
+    for (const explain of [false, true]) {
+      const parameters = { path, query: { explain } };
+      const body = explain ? explained : canonical;
+      const count = calls.length;
+      assert.deepEqual(await client[legacy](parameters), body);
+      assert.deepEqual(
+        calls.slice(count).map(({ method, url }) => [method, url]),
+        [["GET", `${url}?explain=${explain}`]],
+      );
+      assert.deepEqual(await client[companion](parameters), {
+        body,
+        etag: explain ? null : etag,
+      });
+      assert.deepEqual(
+        calls.slice(count + 1).map(({ method, url }) => [method, url]),
+        [["GET", `${url}?explain=${explain}`]],
+      );
+    }
+  }
+});
+
 test("v2 configuration problems expose only typed, redacted extensions", async (t) => {
   // The v2 conventions define these problems before the live OpenAPI does.
   const cases = [
@@ -974,6 +1057,149 @@ test("v2 configuration problems expose only typed, redacted extensions", async (
   };
   await assertProblem(body.type, undefined);
   assert.equal(fixture.calls.length, 2 * cases.length + 1);
+});
+
+test("repository file validation retains typed line numbers and notices", async (t) => {
+  const type = "urn:proofline:api:v2:invalid_configuration";
+  const violation = { key: "strictness", reason: "use a supported value" };
+  const notice = { key: "guidance", reason: "trim the value [redacted]" };
+  const cases = [
+    [
+      {
+        errors: [{ ...violation, line: 7 }],
+        notices: [{ ...notice, reason: `trim the value ${token}`, line: null }],
+      },
+      {
+        errors: [{ ...violation, line: 7 }],
+        notices: [{ ...notice, line: null }],
+      },
+    ],
+    [{ errors: [violation] }, { errors: [violation] }],
+    [
+      { errors: [{ ...violation, line: null }], notices: null },
+      { errors: [{ ...violation, line: null }] },
+    ],
+    [
+      {
+        errors: [
+          { ...violation, line: "7" },
+          { ...violation, line: -1 },
+        ],
+        notices: [
+          { ...notice, line: true },
+          { key: "guidance", reason: false },
+        ],
+      },
+      { errors: [violation, violation], notices: [notice] },
+    ],
+  ];
+  const fixture = await server(t, (_request, response, calls) =>
+    json(
+      response,
+      422,
+      {
+        type,
+        title: "invalid configuration",
+        detail: "edit the file",
+        ...cases[calls.length - 1][0],
+      },
+      { "Content-Type": "application/problem+json" },
+    ),
+  );
+  const client = new ProoflineClient({ baseUrl: fixture.baseUrl, token });
+  const parameters = { path: { org_id: orgId, repo_id: repoId } };
+  const yaml = "version: 2\nstrictness: unknown\n";
+  for (const [, expected] of cases) {
+    const before = fixture.calls.length;
+    await assert.rejects(
+      client.validateRepoConfig(parameters, { yaml }),
+      (error) => {
+        assert(error instanceof ProoflineError);
+        assert.equal(error.status, 422);
+        assert.equal(error.type, type);
+        assert.deepEqual(error.configurationProblem, { type, ...expected });
+        assert(!inspect(error).includes(token));
+        return true;
+      },
+    );
+    assert.deepEqual(
+      fixture.calls
+        .slice(before)
+        .map(({ method, url, body }) => [method, url, JSON.parse(body)]),
+      [["POST", `/v2/orgs/${orgId}/repos/${repoId}/config:validate`, { yaml }]],
+    );
+  }
+});
+
+test("repository file validation declares and decodes access refusals", async (t) => {
+  const problems = [
+    {
+      type: "urn:proofline:api:v2:not_authorized",
+      status: 403,
+      title: "forbidden",
+      detail:
+        "validating repository configuration needs write access to acme/project, which this account does not hold on GitHub",
+      code: "repository_write_access_required",
+    },
+    {
+      type: "urn:proofline:api:v2:not_found",
+      status: 404,
+      title: "Not Found",
+      detail: "Not found.",
+    },
+  ];
+  const fixture = await server(t, (_request, response, calls) => {
+    const problem = problems[(calls.length - 1) % problems.length];
+    json(response, problem.status, problem, {
+      "Content-Type": "application/problem+json",
+    });
+  });
+  const client = new ProoflineClient({ baseUrl: fixture.baseUrl, token });
+  const body = { yaml: "version: 2" };
+  const selectors = [
+    [
+      "/v2/orgs/{org_id}/repos/{repo_id}/config:validate",
+      () =>
+        client.validateRepoConfig(
+          { path: { org_id: orgId, repo_id: repoId } },
+          body,
+        ),
+    ],
+    [
+      "/v2/orgs/{org_id}/repos/config:validate",
+      () =>
+        client.validateNamedRepoConfig(
+          {
+            path: { org_id: orgId },
+            query: {
+              full_name: "acme/project",
+              provider: "github",
+              host: "git.acme.test",
+            },
+          },
+          body,
+        ),
+    ],
+  ];
+  for (const [path, validate] of selectors) {
+    for (const problem of problems) {
+      assert.equal(
+        contract.paths[path].post.responses[problem.status]?.content[
+          "application/problem+json"
+        ]?.schema.$ref,
+        "#/components/schemas/Problem",
+        `${path} must declare a typed ${problem.status} response`,
+      );
+      await assert.rejects(validate, (error) => {
+        assert(error instanceof ProoflineError);
+        assert.equal(error.status, problem.status);
+        assert.equal(error.type, problem.type);
+        assert.equal(error.detail, problem.detail);
+        assert.equal(error.code, problem.code);
+        return true;
+      });
+    }
+  }
 });
 
 test("a problem without a detail keeps its status and title", async (t) => {
@@ -2798,4 +3024,19 @@ export async function use(client: ProoflineClient): Promise<void> {
     "NodeNext",
     fixture,
   ]);
+});
+
+test("query objects explode into one pair per member", async (t) => {
+  const fixture = await server(t, (_request, response) =>
+    json(response, 200, { operation: "set_environment_rule" }),
+  );
+  const client = new ProoflineClient({ baseUrl: fixture.baseUrl, token });
+  await client.describeConfigurationOperation({
+    path: { org_id: orgId, operation: "set_environment_rule" },
+    query: { parameters: { repo_id: repoId, env_id: "staging east" } },
+  });
+  assert.equal(
+    fixture.calls[0].url,
+    `/v2/orgs/${orgId}/config/operations/set_environment_rule?repo_id=${repoId}&env_id=staging+east`,
+  );
 });
